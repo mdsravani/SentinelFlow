@@ -2,4 +2,5 @@ venv/
 .env
 __pycache__/
 .pytest_cache/
-.ruff_cache/data/
+.ruff_cache/
+data/
