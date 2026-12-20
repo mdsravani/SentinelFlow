@@ -13,7 +13,10 @@ MAXLEN = 10_000
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.redis = aioredis.from_url(
-        get_settings().upstash_redis_url, decode_responses=True, socket_timeout=10
+        get_settings().upstash_redis_url,
+        decode_responses=True,
+        socket_timeout=30,
+        socket_connect_timeout=30,
     )
     yield
     await app.state.redis.aclose()
