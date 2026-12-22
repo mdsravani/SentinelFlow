@@ -5,6 +5,7 @@ import socket
 import redis
 from pydantic import ValidationError
 
+from app.anomaly import AnomalyDetector
 from app.config import get_settings
 from app.schemas import TelemetryEvent
 
@@ -36,27 +37,38 @@ def ensure_group(r: redis.Redis) -> None:
             raise
 
 
-def handle_batch(r: redis.Redis, messages: list, ack: bool = True) -> tuple[int, int]:
-    """Validate each message, then acknowledge the whole batch with one command."""
-    ok = bad = 0
+def handle_batch(
+    r: redis.Redis, messages: list, detector: AnomalyDetector, ack: bool = True
+) -> tuple[int, int, int]:
+    """Validate, filter, then acknowledge the whole batch with one command."""
+    ok = bad = flagged = 0
     ack_ids = []
     for msg_id, fields in messages:
         try:
-            TelemetryEvent.model_validate_json(fields["payload"])
+            event = TelemetryEvent.model_validate_json(fields["payload"])
+            verdict = detector.evaluate(event)
             ok += 1
-            # Milestone 2 plugs the anomaly filter in here.
+            if verdict.is_anomaly:
+                flagged += 1
+                z = "n/a" if verdict.z_score is None else f"{verdict.z_score:.1f}"
+                log.warning(
+                    "ANOMALY %s %s status=%d latency=%.0fms reason=%s z=%s",
+                    event.service, event.endpoint, event.status_code,
+                    event.latency_ms, verdict.reason, z,
+                )
+                # Milestone 3+: dedup, runbook retrieval and the LLM plug in here.
         except (ValidationError, KeyError) as exc:
             bad += 1
             log.warning("poison message %s skipped: %s", msg_id, exc)
         ack_ids.append(msg_id)  # valid or poison, it is finished either way
     if ack and ack_ids:
         r.xack(STREAM, GROUP, *ack_ids)
-    return ok, bad
+    return ok, bad, flagged
 
 
-def drain_pending(r: redis.Redis) -> tuple[int, int]:
+def drain_pending(r: redis.Redis, detector: AnomalyDetector) -> tuple[int, int, int]:
     """Finish messages delivered to us earlier but never acknowledged."""
-    total_ok = total_bad = 0
+    total = [0, 0, 0]
     while True:
         resp = r.xreadgroup(GROUP, CONSUMER, {STREAM: "0"}, count=BATCH_SIZE)
         if not resp:
@@ -64,23 +76,24 @@ def drain_pending(r: redis.Redis) -> tuple[int, int]:
         _, messages = resp[0]
         if not messages:
             break
-        ok, bad = handle_batch(r, messages)
-        total_ok += ok
-        total_bad += bad
-    return total_ok, total_bad
+        for i, n in enumerate(handle_batch(r, messages, detector)):
+            total[i] += n
+    return tuple(total)
 
 
 def run(once: bool, ack: bool) -> None:
     r = get_client()
     ensure_group(r)
-    total_ok = total_bad = 0
+    detector = AnomalyDetector()
+    total_ok = total_bad = total_flagged = 0
 
     if ack:
-        ok, bad = drain_pending(r)
+        ok, bad, flagged = drain_pending(r, detector)
         if ok or bad:
             log.info("recovered %d pending messages", ok + bad)
         total_ok += ok
         total_bad += bad
+        total_flagged += flagged
 
     log.info("worker %s listening (batch=%d)", CONSUMER, BATCH_SIZE)
     try:
@@ -93,13 +106,19 @@ def run(once: bool, ack: bool) -> None:
                     break
                 continue
             _, messages = resp[0]
-            ok, bad = handle_batch(r, messages, ack)
+            ok, bad, flagged = handle_batch(r, messages, detector, ack)
             total_ok += ok
             total_bad += bad
-            log.info("batch of %d: %d valid, %d invalid", len(messages), ok, bad)
+            total_flagged += flagged
+            log.info(
+                "batch of %d: %d valid, %d invalid, %d flagged",
+                len(messages), ok, bad, flagged,
+            )
     except KeyboardInterrupt:
         log.info("shutting down")
-    log.info("done: %d valid, %d invalid", total_ok, total_bad)
+    log.info(
+        "done: %d valid, %d invalid, %d flagged", total_ok, total_bad, total_flagged
+    )
 
 
 def main() -> None:
