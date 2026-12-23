@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from app.anomaly import AnomalyDetector
 from app.config import get_settings
+from app.dedup import claim_incident, error_signature
 from app.schemas import TelemetryEvent
 
 STREAM = "sentinel:events"
@@ -39,9 +40,9 @@ def ensure_group(r: redis.Redis) -> None:
 
 def handle_batch(
     r: redis.Redis, messages: list, detector: AnomalyDetector, ack: bool = True
-) -> tuple[int, int, int]:
-    """Validate, filter, then acknowledge the whole batch with one command."""
-    ok = bad = flagged = 0
+) -> tuple[int, int, int, int]:
+    """Validate, filter, dedup, then acknowledge the whole batch with one command."""
+    ok = bad = flagged = escalated = 0
     ack_ids = []
     for msg_id, fields in messages:
         try:
@@ -50,25 +51,30 @@ def handle_batch(
             ok += 1
             if verdict.is_anomaly:
                 flagged += 1
-                z = "n/a" if verdict.z_score is None else f"{verdict.z_score:.1f}"
-                log.warning(
-                    "ANOMALY %s %s status=%d latency=%.0fms reason=%s z=%s",
-                    event.service, event.endpoint, event.status_code,
-                    event.latency_ms, verdict.reason, z,
-                )
-                # Milestone 3+: dedup, runbook retrieval and the LLM plug in here.
+                sig = error_signature(event)
+                if claim_incident(r, sig):
+                    escalated += 1
+                    z = "n/a" if verdict.z_score is None else f"{verdict.z_score:.1f}"
+                    log.warning(
+                        "ESCALATE sig=%s %s %s status=%d latency=%.0fms reason=%s z=%s",
+                        sig, event.service, event.endpoint, event.status_code,
+                        event.latency_ms, verdict.reason, z,
+                    )
+                    # Next milestones: runbook retrieval and the LLM plug in here.
         except (ValidationError, KeyError) as exc:
             bad += 1
             log.warning("poison message %s skipped: %s", msg_id, exc)
-        ack_ids.append(msg_id)  # valid or poison, it is finished either way
+        ack_ids.append(msg_id)
     if ack and ack_ids:
         r.xack(STREAM, GROUP, *ack_ids)
-    return ok, bad, flagged
+    return ok, bad, flagged, escalated
 
 
-def drain_pending(r: redis.Redis, detector: AnomalyDetector) -> tuple[int, int, int]:
+def drain_pending(
+    r: redis.Redis, detector: AnomalyDetector
+) -> tuple[int, int, int, int]:
     """Finish messages delivered to us earlier but never acknowledged."""
-    total = [0, 0, 0]
+    total = [0, 0, 0, 0]
     while True:
         resp = r.xreadgroup(GROUP, CONSUMER, {STREAM: "0"}, count=BATCH_SIZE)
         if not resp:
@@ -85,15 +91,16 @@ def run(once: bool, ack: bool) -> None:
     r = get_client()
     ensure_group(r)
     detector = AnomalyDetector()
-    total_ok = total_bad = total_flagged = 0
+    total_ok = total_bad = total_flagged = total_escalated = 0
 
     if ack:
-        ok, bad, flagged = drain_pending(r, detector)
+        ok, bad, flagged, escalated = drain_pending(r, detector)
         if ok or bad:
             log.info("recovered %d pending messages", ok + bad)
         total_ok += ok
         total_bad += bad
         total_flagged += flagged
+        total_escalated += escalated
 
     log.info("worker %s listening (batch=%d)", CONSUMER, BATCH_SIZE)
     try:
@@ -106,18 +113,21 @@ def run(once: bool, ack: bool) -> None:
                     break
                 continue
             _, messages = resp[0]
-            ok, bad, flagged = handle_batch(r, messages, detector, ack)
+            ok, bad, flagged, escalated = handle_batch(r, messages, detector, ack)
             total_ok += ok
             total_bad += bad
             total_flagged += flagged
+            total_escalated += escalated
             log.info(
-                "batch of %d: %d valid, %d invalid, %d flagged",
-                len(messages), ok, bad, flagged,
+                "batch of %d: %d valid, %d invalid, %d flagged, %d escalated",
+                len(messages), ok, bad, flagged, escalated,
             )
+            
     except KeyboardInterrupt:
-        log.info("shutting down")
-    log.info(
-        "done: %d valid, %d invalid, %d flagged", total_ok, total_bad, total_flagged
+            log.info(
+        "done: %d valid, %d invalid, %d flagged, %d escalated",
+        total_ok, total_bad, total_flagged, total_escalated,
+    
     )
 
 
