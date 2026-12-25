@@ -8,6 +8,7 @@ class Settings(BaseSettings):
 
     upstash_redis_url: str
     database_url: str
+    gemini_api_key: str = ""
 
 
 @lru_cache
