@@ -1,13 +1,16 @@
 import argparse
 import logging
 import socket
+from collections import Counter
 
 import redis
 from pydantic import ValidationError
 
 from app.anomaly import AnomalyDetector
 from app.config import get_settings
-from app.dedup import claim_incident, error_signature
+from app.dedup import claim_incident, error_signature, release_incident
+from app.diagnosis import LLMConfigError
+from app.pipeline import Store, escalate, record_suppressed
 from app.schemas import TelemetryEvent
 
 STREAM = "sentinel:events"
@@ -29,7 +32,6 @@ def get_client() -> redis.Redis:
 
 
 def ensure_group(r: redis.Redis) -> None:
-    """Create the consumer group once. id='0' means: start from the oldest event."""
     try:
         r.xgroup_create(STREAM, GROUP, id="0", mkstream=True)
         log.info("created consumer group %s", GROUP)
@@ -38,43 +40,64 @@ def ensure_group(r: redis.Redis) -> None:
             raise
 
 
-def handle_batch(
-    r: redis.Redis, messages: list, detector: AnomalyDetector, ack: bool = True
-) -> tuple[int, int, int, int]:
-    """Validate, filter, dedup, then acknowledge the whole batch with one command."""
-    ok = bad = flagged = escalated = 0
+def handle_batch(r, store: Store, messages: list, detector: AnomalyDetector,
+                 ack: bool = True) -> Counter:
+    stats: Counter = Counter()
+    dupes: Counter = Counter()
     ack_ids = []
     for msg_id, fields in messages:
         try:
             event = TelemetryEvent.model_validate_json(fields["payload"])
-            verdict = detector.evaluate(event)
-            ok += 1
-            if verdict.is_anomaly:
-                flagged += 1
-                sig = error_signature(event)
-                if claim_incident(r, sig):
-                    escalated += 1
-                    z = "n/a" if verdict.z_score is None else f"{verdict.z_score:.1f}"
-                    log.warning(
-                        "ESCALATE sig=%s %s %s status=%d latency=%.0fms reason=%s z=%s",
-                        sig, event.service, event.endpoint, event.status_code,
-                        event.latency_ms, verdict.reason, z,
-                    )
-                    # Next milestones: runbook retrieval and the LLM plug in here.
         except (ValidationError, KeyError) as exc:
-            bad += 1
+            stats["invalid"] += 1
             log.warning("poison message %s skipped: %s", msg_id, exc)
+            ack_ids.append(msg_id)
+            continue
+        stats["valid"] += 1
+        verdict = detector.evaluate(event)
+        if verdict.is_anomaly:
+            stats["flagged"] += 1
+            sig = error_signature(event)
+            if not claim_incident(r, sig):
+                stats["suppressed"] += 1
+                dupes[sig] += 1
+            else:
+                try:
+                    out = escalate(r, store.conn(), event, sig)
+                except LLMConfigError:
+                    release_incident(r, sig)
+                    raise  # a human must fix the key or model name
+                except Exception:
+                    log.exception("escalation failed for %s, will retry later", event.event_id)
+                    release_incident(r, sig)
+                    store.reset()
+                    stats["failed"] += 1
+                    continue  # not acknowledged: stays pending for a retry
+                stats["escalated"] += 1
+                stats["degraded"] += out["status"] != "OK"
+                stats["cache_hits"] += out["cache_hit"]
+                log.warning(
+                    "ESCALATE sig=%s %s status=%s runbook=%s tokens=%d cache_hit=%s",
+                    sig, event.service, out["status"], out["slug"],
+                    out["tokens"], out["cache_hit"],
+                )
         ack_ids.append(msg_id)
+
+    for sig, count in dupes.items():
+        try:
+            record_suppressed(store.conn(), sig, count)
+        except Exception:
+            store.reset()
+            log.warning("could not record %d suppressed duplicates for %s", count, sig)
+
     if ack and ack_ids:
         r.xack(STREAM, GROUP, *ack_ids)
-    return ok, bad, flagged, escalated
+    return stats
 
 
-def drain_pending(
-    r: redis.Redis, detector: AnomalyDetector
-) -> tuple[int, int, int, int]:
+def drain_pending(r, store: Store, detector: AnomalyDetector) -> Counter:
     """Finish messages delivered to us earlier but never acknowledged."""
-    total = [0, 0, 0, 0]
+    total: Counter = Counter()
     while True:
         resp = r.xreadgroup(GROUP, CONSUMER, {STREAM: "0"}, count=BATCH_SIZE)
         if not resp:
@@ -82,52 +105,47 @@ def drain_pending(
         _, messages = resp[0]
         if not messages:
             break
-        for i, n in enumerate(handle_batch(r, messages, detector)):
-            total[i] += n
-    return tuple(total)
+        batch = handle_batch(r, store, messages, detector)
+        total.update(batch)
+        if batch["failed"]:
+            break  # failed messages stay pending, so stop instead of looping forever
+    return total
 
 
 def run(once: bool, ack: bool) -> None:
     r = get_client()
     ensure_group(r)
     detector = AnomalyDetector()
-    total_ok = total_bad = total_flagged = total_escalated = 0
-
-    if ack:
-        ok, bad, flagged, escalated = drain_pending(r, detector)
-        if ok or bad:
-            log.info("recovered %d pending messages", ok + bad)
-        total_ok += ok
-        total_bad += bad
-        total_flagged += flagged
-        total_escalated += escalated
-
-    log.info("worker %s listening (batch=%d)", CONSUMER, BATCH_SIZE)
+    store = Store()
+    total: Counter = Counter()
     try:
+        if ack:
+            recovered = drain_pending(r, store, detector)
+            if recovered["valid"] or recovered["invalid"]:
+                log.info("recovered %d pending messages",
+                         recovered["valid"] + recovered["invalid"])
+            total.update(recovered)
+
+        log.info("worker %s listening (batch=%d)", CONSUMER, BATCH_SIZE)
         while True:
-            resp = r.xreadgroup(
-                GROUP, CONSUMER, {STREAM: ">"}, count=BATCH_SIZE, block=BLOCK_MS
-            )
+            resp = r.xreadgroup(GROUP, CONSUMER, {STREAM: ">"}, count=BATCH_SIZE, block=BLOCK_MS)
             if not resp:
                 if once:
                     break
                 continue
             _, messages = resp[0]
-            ok, bad, flagged, escalated = handle_batch(r, messages, detector, ack)
-            total_ok += ok
-            total_bad += bad
-            total_flagged += flagged
-            total_escalated += escalated
-            log.info(
-                "batch of %d: %d valid, %d invalid, %d flagged, %d escalated",
-                len(messages), ok, bad, flagged, escalated,
-            )
-            
+            batch = handle_batch(r, store, messages, detector, ack)
+            total.update(batch)
+            log.info("batch of %d: %s", len(messages), dict(batch))
     except KeyboardInterrupt:
-            log.info(
-        "done: %d valid, %d invalid, %d flagged, %d escalated",
-        total_ok, total_bad, total_flagged, total_escalated,
-    
+        log.info("shutting down")
+    finally:
+        store.close()
+    log.info(
+        "done: %d valid, %d invalid, %d flagged, %d escalated, %d suppressed, "
+        "%d degraded, %d cache hits, %d failed",
+        total["valid"], total["invalid"], total["flagged"], total["escalated"],
+        total["suppressed"], total["degraded"], total["cache_hits"], total["failed"],
     )
 
 

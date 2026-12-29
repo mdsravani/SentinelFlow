@@ -28,3 +28,8 @@ def error_signature(event: TelemetryEvent) -> str:
 def claim_incident(r: redis.Redis, signature: str, ttl: int = DEDUP_TTL_SECONDS) -> bool:
     """True if this is the first event for the signature in the TTL window."""
     return bool(r.set(f"{KEY_PREFIX}{signature}", "1", nx=True, ex=ttl))
+
+
+def release_incident(r: redis.Redis, signature: str) -> None:
+    """Free the claim so a failed escalation can be retried."""
+    r.delete(f"{KEY_PREFIX}{signature}")
