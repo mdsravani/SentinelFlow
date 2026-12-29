@@ -30,7 +30,7 @@ if not candidates:
     print("none matched. all generateContent models:", names)
     raise SystemExit(1)
 
-pick = sorted(candidates)[-1]
+pick = max(candidates)
 env = Path(".env")
 lines = [ln for ln in env.read_text().splitlines() if not ln.startswith("GEMINI_MODEL=")]
 lines.append(f"GEMINI_MODEL={pick}")

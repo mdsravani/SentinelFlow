@@ -10,6 +10,3 @@ with connect() as conn:
         "where table_name = 'incidents' order by ordinal_position"
     ).fetchall()
 print([c[0] for c in cols])
-def release_incident(r: redis.Redis, signature: str) -> None:
-    """Free the claim so a failed escalation can be retried."""
-    r.delete(f"{KEY_PREFIX}{signature}")

@@ -62,7 +62,7 @@ def fallback_result():
     )
 
 
-SEARCH = lambda conn, text: ("db-pool", 0.1)  # noqa: E731
+SEARCH = lambda conn, text: ("db-pool", 0.1)
 
 
 def test_second_escalation_hits_the_cache_and_skips_the_llm():

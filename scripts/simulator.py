@@ -2,7 +2,7 @@
 import json
 import random
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,7 +20,7 @@ SERVICES = [
 def make_event(service, endpoint, status_code, latency_ms, error_message=None) -> dict:
     return {
         "event_id": str(uuid4()),
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "timestamp": datetime.now(UTC).isoformat(),
         "service": service,
         "endpoint": endpoint,
         "status_code": status_code,

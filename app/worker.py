@@ -88,8 +88,7 @@ def handle_batch(r, store: Store, messages: list, detector: AnomalyDetector,
             record_suppressed(store.conn(), sig, count)
         except Exception:
             store.reset()
-            log.warning("could not record %d suppressed duplicates for %s", count, sig)
-
+            log.exception("could not record %d suppressed duplicates for %s", count, sig)
     if ack and ack_ids:
         r.xack(STREAM, GROUP, *ack_ids)
     return stats

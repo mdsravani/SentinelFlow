@@ -1,4 +1,4 @@
-﻿from datetime import datetime, timezone
+﻿from datetime import UTC, datetime
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 
 class TelemetryEvent(BaseModel):
     event_id: str = Field(default_factory=lambda: str(uuid4()), min_length=8, max_length=64)
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
     service: str = Field(min_length=1, max_length=64)
     endpoint: str = Field(min_length=1, max_length=128)
     status_code: int = Field(ge=100, le=599)
