@@ -1,24 +1,41 @@
+import asyncio
+import logging
+import threading
 from contextlib import asynccontextmanager
 
 import redis.asyncio as aioredis
 from fastapi import FastAPI, Request
+from redis.exceptions import ResponseError
 
 from app.config import get_settings
+from app.retrieval import connect
 from app.schemas import TelemetryEvent
+from app.worker import GROUP, STREAM, run_forever
 
-STREAM = "sentinel:events"
 MAXLEN = 10_000
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings = get_settings()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     app.state.redis = aioredis.from_url(
-        get_settings().upstash_redis_url,
+        settings.upstash_redis_url,
         decode_responses=True,
         socket_timeout=30,
         socket_connect_timeout=30,
     )
+    app.state.stop = threading.Event()
+    app.state.worker_status = {"state": "disabled"}
+    if settings.run_worker:
+        threading.Thread(
+            target=run_forever,
+            args=(app.state.stop, app.state.worker_status),
+            daemon=True,
+            name="sentinel-worker",
+        ).start()
     yield
+    app.state.stop.set()
     await app.state.redis.aclose()
 
 
@@ -36,3 +53,38 @@ async def ingest(event: TelemetryEvent, request: Request):
         STREAM, {"payload": event.model_dump_json()}, maxlen=MAXLEN, approximate=True
     )
     return {"accepted": True, "event_id": event.event_id, "stream_id": msg_id}
+
+
+def _incident_totals() -> dict:
+    with connect() as conn:
+        row = conn.execute(
+            "select count(*), count(*) filter (where status <> 'OK'), "
+            "count(*) filter (where cache_hit), coalesce(sum(tokens_used), 0), "
+            "coalesce(sum(duplicates_suppressed), 0), "
+            "coalesce(sum(estimated_cost_saved_usd), 0) from incidents"
+        ).fetchone()
+    return {
+        "incidents": row[0],
+        "degraded": row[1],
+        "cache_hits": row[2],
+        "tokens_used": int(row[3]),
+        "duplicates_suppressed": int(row[4]),
+        "estimated_cost_saved_usd": float(row[5]),
+    }
+
+
+@app.get("/stats")
+async def stats(request: Request):
+    r = request.app.state.redis
+    stream_length = await r.xlen(STREAM)
+    try:
+        pending = (await r.xpending(STREAM, GROUP))["pending"]
+    except ResponseError:
+        pending = 0  # the consumer group doesn't exist yet
+    totals = await asyncio.to_thread(_incident_totals)
+    return {
+        "worker": request.app.state.worker_status,
+        "stream_length": stream_length,
+        "pending": pending,
+        **totals,
+    }

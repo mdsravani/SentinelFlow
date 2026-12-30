@@ -1,6 +1,7 @@
 import argparse
 import logging
 import socket
+import threading
 from collections import Counter
 
 import redis
@@ -15,11 +16,13 @@ from app.schemas import TelemetryEvent
 
 STREAM = "sentinel:events"
 GROUP = "sentinel-workers"
-CONSUMER = f"worker-{socket.gethostname()}"
 BATCH_SIZE = 50
-BLOCK_MS = 5000
 
 log = logging.getLogger("sentinel.worker")
+
+
+def consumer_name() -> str:
+    return get_settings().consumer_name or f"worker-{socket.gethostname()}"
 
 
 def get_client() -> redis.Redis:
@@ -89,6 +92,7 @@ def handle_batch(r, store: Store, messages: list, detector: AnomalyDetector,
         except Exception:
             store.reset()
             log.exception("could not record %d suppressed duplicates for %s", count, sig)
+
     if ack and ack_ids:
         r.xack(STREAM, GROUP, *ack_ids)
     return stats
@@ -98,7 +102,7 @@ def drain_pending(r, store: Store, detector: AnomalyDetector) -> Counter:
     """Finish messages delivered to us earlier but never acknowledged."""
     total: Counter = Counter()
     while True:
-        resp = r.xreadgroup(GROUP, CONSUMER, {STREAM: "0"}, count=BATCH_SIZE)
+        resp = r.xreadgroup(GROUP, consumer_name(), {STREAM: "0"}, count=BATCH_SIZE)
         if not resp:
             break
         _, messages = resp[0]
@@ -111,7 +115,10 @@ def drain_pending(r, store: Store, detector: AnomalyDetector) -> Counter:
     return total
 
 
-def run(once: bool, ack: bool) -> None:
+def run(once: bool, ack: bool, stop: threading.Event | None = None) -> None:
+    stop = stop or threading.Event()
+    block_ms = get_settings().worker_block_ms
+    consumer = consumer_name()
     r = get_client()
     ensure_group(r)
     detector = AnomalyDetector()
@@ -125,9 +132,9 @@ def run(once: bool, ack: bool) -> None:
                          recovered["valid"] + recovered["invalid"])
             total.update(recovered)
 
-        log.info("worker %s listening (batch=%d)", CONSUMER, BATCH_SIZE)
-        while True:
-            resp = r.xreadgroup(GROUP, CONSUMER, {STREAM: ">"}, count=BATCH_SIZE, block=BLOCK_MS)
+        log.info("worker %s listening (batch=%d, block=%dms)", consumer, BATCH_SIZE, block_ms)
+        while not stop.is_set():
+            resp = r.xreadgroup(GROUP, consumer, {STREAM: ">"}, count=BATCH_SIZE, block=block_ms)
             if not resp:
                 if once:
                     break
@@ -146,6 +153,23 @@ def run(once: bool, ack: bool) -> None:
         total["valid"], total["invalid"], total["flagged"], total["escalated"],
         total["suppressed"], total["degraded"], total["cache_hits"], total["failed"],
     )
+
+
+def run_forever(stop: threading.Event, status: dict) -> None:
+    """Keep the worker alive inside the web process and back off after crashes."""
+    while not stop.is_set():
+        status["state"] = "running"
+        try:
+            run(once=False, ack=True, stop=stop)
+        except LLMConfigError as exc:
+            status.update(state="config_error", error=str(exc)[:200])
+            log.error("worker stopped, fix the LLM configuration: %s", exc)
+            return
+        except Exception as exc:
+            status.update(state="restarting", error=f"{type(exc).__name__}: {exc}"[:200])
+            log.exception("worker crashed, restarting in 10 seconds")
+            stop.wait(10)
+    status["state"] = "stopped"
 
 
 def main() -> None:

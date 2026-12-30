@@ -11,6 +11,9 @@ class Settings(BaseSettings):
     database_url: str
     gemini_api_key: str = ""
     gemini_model: str = ""
+    consumer_name: str = ""
+    run_worker: bool = False
+    worker_block_ms: int = 5000
 
 
 @lru_cache
