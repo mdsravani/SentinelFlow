@@ -1,10 +1,12 @@
 import asyncio
 import logging
+import secrets
 import threading
 from contextlib import asynccontextmanager
+from typing import Annotated
 
 import redis.asyncio as aioredis
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from redis.exceptions import ResponseError
 
 from app.config import get_settings
@@ -42,12 +44,18 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="SentinelFlow", lifespan=lifespan)
 
 
+def require_api_key(x_api_key: Annotated[str, Header()] = "") -> None:
+    expected = get_settings().ingest_api_key
+    if expected and not secrets.compare_digest(x_api_key.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="invalid or missing API key")
+
+
 @app.get("/health")
 async def health(request: Request):
     return {"status": "ok", "redis": await request.app.state.redis.ping()}
 
 
-@app.post("/ingest", status_code=202)
+@app.post("/ingest", status_code=202, dependencies=[Depends(require_api_key)])
 async def ingest(event: TelemetryEvent, request: Request):
     msg_id = await request.app.state.redis.xadd(
         STREAM, {"payload": event.model_dump_json()}, maxlen=MAXLEN, approximate=True
@@ -83,7 +91,7 @@ async def stats(request: Request):
         pending = 0  # the consumer group doesn't exist yet
     totals = await asyncio.to_thread(_incident_totals)
     return {
-        "worker": request.app.state.worker_status,
+        "worker": {"state": request.app.state.worker_status.get("state")},
         "stream_length": stream_length,
         "pending": pending,
         **totals,

@@ -1,5 +1,6 @@
 ﻿import argparse
 import json
+import os
 import random
 from collections import Counter
 from datetime import UTC, datetime
@@ -83,7 +84,10 @@ def run(generator, count: int, base_url: str, dry_run: bool) -> None:
     LABELS_PATH.parent.mkdir(exist_ok=True)
     counts: Counter = Counter()
     statuses: Counter = Counter()
-    client = None if dry_run else httpx.Client(timeout=30)
+    #client = None if dry_run else httpx.Client(timeout=30)
+    client = None if dry_run else httpx.Client(
+        timeout=30, headers={"X-API-Key": os.getenv("INGEST_API_KEY", "")}
+    )
     try:
         with LABELS_PATH.open("a", encoding="utf-8") as labels:
             for _ in range(count):

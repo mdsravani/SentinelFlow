@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     consumer_name: str = ""
     run_worker: bool = False
     worker_block_ms: int = 5000
+    ingest_api_key: str = ""
 
 
 @lru_cache

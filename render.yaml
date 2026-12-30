@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: sentinelflow
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.14.2
+      - key: RUN_WORKER
+        value: "true"
+      - key: CONSUMER_NAME
+        value: worker-render
+      - key: WORKER_BLOCK_MS
+        value: "20000"
+      - key: GEMINI_MODEL
+        value: gemini-flash-lite-latest
+      - key: INGEST_API_KEY
+        generateValue: true
+      - key: UPSTASH_REDIS_URL
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
